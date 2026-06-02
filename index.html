@@ -1,0 +1,972 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Biopus - Recorrido hist&#243;rico</title>
+<link rel="stylesheet" href="signal-pulse.css">
+<style>
+  @media (max-width: 480px) {
+    .signal-connector { display: none; }
+    .timeline-card { width: 130px; }
+    .timeline-card--above { bottom: calc(50% + 8px) !important; }
+    .timeline-card--below { top: calc(50% + 8px) !important; }
+  }
+  .detail-overlay { overscroll-behavior: contain; }
+  .detail-overlay-inner { overscroll-behavior: contain; }
+</style>
+</head>
+<body>
+
+<div class="observatory-loading" id="loading">
+  <div class="loading-pulse"></div>
+  <div class="loading-text">Receiving signals</div>
+</div>
+
+<div class="observatory" id="observatory">
+  <div class="observatory-backdrop" id="backdrop">
+    <canvas id="backdropCanvas" class="backdrop-canvas"></canvas>
+  </div>
+  <header class="observatory-header">
+    <div>
+      <div class="observatory-title">Biopus - Recorrido hist&#243;rico</div>
+    </div>
+    <div class="observatory-time" id="timeDisplay">
+      <span class="year-highlight">REC</span> · monitoring
+    </div>
+  </header>
+
+  <div class="timeline-container" id="timelineContainer" role="region" aria-label="Biopus historical timeline">
+    <canvas class="deco-canvas" id="decoCanvas"></canvas>
+    <div class="scan-line"></div>
+    <div class="timeline-track" id="timelineTrack">
+      <div class="timeline-axis-line"></div>
+      <div class="timeline-axis-pulse"></div>
+    </div>
+    <div class="signal-indicator">
+      <span>Signal</span>
+      <div class="signal-bars">
+        <div class="signal-bar"></div>
+        <div class="signal-bar"></div>
+        <div class="signal-bar"></div>
+        <div class="signal-bar"></div>
+      </div>
+    </div>
+    <div class="scroll-hint">← drag to navigate →</div>
+  </div>
+</div>
+
+<!-- Detail Overlay -->
+<div class="detail-overlay" id="detailOverlay" role="dialog" aria-label="Artwork detail">
+  <div class="detail-overlay-inner" id="detailInner">
+    <button class="detail-close" id="detailClose" aria-label="Close">✕</button>
+    <div id="detailContent"></div>
+  </div>
+</div>
+
+<!-- Image Lightbox -->
+<div class="image-lightbox" id="imageLightbox">
+  <button class="image-lightbox-close" id="lightboxClose" aria-label="Close image">✕</button>
+  <img class="image-lightbox-img" id="lightboxImg" src="" alt="Full size image">
+</div>
+
+<script>
+(function() {
+  'use strict';
+
+  const TIMELINE_START = 2001;
+  const TIMELINE_END   = 2026;
+  const CARD_WIDTH     = 210;
+  const CONNECTOR_GAP  = 100;
+  const CARD_GAP       = 14;   // gap between cards in same year cluster
+  let timelineContentWidth = 0; // computed total content width
+  let firstMarkerX    = 0;   // x of first year marker (for scroll bounds)
+  let lastMarkerX     = 0;   // x of last year marker
+  const ruta_imagenes = 'imagen/';
+  const ruta_textos   = 'textos/';
+
+  const container  = document.getElementById('timelineContainer');
+  const track      = document.getElementById('timelineTrack');
+  const overlay    = document.getElementById('detailOverlay');
+  const detailCont = document.getElementById('detailContent');
+  const closeBtn   = document.getElementById('detailClose');
+  const loading    = document.getElementById('loading');
+  const canvas     = document.getElementById('decoCanvas');
+  const ctx        = canvas.getContext('2d');
+
+  let artworks    = [];
+  let scrollX     = 0;
+  let scrollY     = 0; // vertical parallax offset
+  let targetScrollY = 0;
+  let isDragging  = false;
+  let dragStartX  = 0;
+  let dragStartScroll = 0;
+  let animFrameId = null;
+  let isVisible   = true;
+  let parallaxRaf = null;
+
+  function parseYear(raw) {
+    if (!raw) return TIMELINE_START;
+    var m = String(raw).match(/(\d{4})/);
+    return m ? parseInt(m[1], 10) : TIMELINE_START;
+  }
+
+  function getRepImage(obra) {
+    var fotos = obra.querySelectorAll('fotos foto');
+    var urls = [];
+    fotos.forEach(function(f) {
+      var url = f.getAttribute('url');
+      if (url) urls.push(ruta_imagenes + url);
+    });
+    if (urls.length > 0) return urls[Math.floor(Math.random() * urls.length)];
+    return '';
+  }
+
+  function getGalleryImages(obra) {
+    var images = [];
+    var fotos = obra.querySelectorAll('fotos foto');
+    fotos.forEach(function(f) {
+      var url = f.getAttribute('url');
+      if (url) images.push(ruta_imagenes + url);
+    });
+    return images;
+  }
+
+  function parseXML(xmlText) {
+    var parser = new DOMParser();
+    var doc = parser.parseFromString(xmlText, 'text/xml');
+    if (doc.querySelector('parsererror')) {
+      console.warn('XML strict parse failed, using fallback parser');
+      return extractWorksFromRaw(xmlText);
+    }
+    var obras = doc.querySelectorAll('obra');
+    var list = [];
+    obras.forEach(function(obra) {
+      var titulo = (obra.querySelector('titulo') ? obra.querySelector('titulo').textContent : '').trim();
+      if (!titulo) return;
+      list.push({
+        titulo: titulo,
+        year: parseYear((obra.querySelector('anio') ? obra.querySelector('anio').textContent : '').trim()),
+        anioRaw: (obra.querySelector('anio') ? obra.querySelector('anio').textContent : '').trim(),
+        genero: (obra.querySelector('genero') ? obra.querySelector('genero').textContent : '').trim(),
+        breve: (obra.querySelector('breve') ? obra.querySelector('breve').textContent : '').trim(),
+        descripcion: (obra.querySelector('descripcion') ? obra.querySelector('descripcion').textContent : '').trim(),
+        autores: (obra.querySelector('autores') ? obra.querySelector('autores').textContent : '').trim(),
+        images: getGalleryImages(obra),
+        repImage: getRepImage(obra),
+        videos: (function() {
+          var vids = [];
+          obra.querySelectorAll('videos video').forEach(function(v) {
+            var url = v.getAttribute('url') || v.textContent.trim();
+            if (url) vids.push(url);
+          });
+          return vids;
+        })(),
+        presentaciones: (function() {
+          var pres = [];
+          obra.querySelectorAll('presentaciones presentacion').forEach(function(p) {
+            pres.push({
+              fecha: p.querySelector('fecha') ? (p.querySelector('fecha').textContent || '').trim() : '',
+              lugar: p.querySelector('lugar') ? (p.querySelector('lugar').textContent || '').trim() : '',
+              evento: p.querySelector('evento') ? (p.querySelector('evento').textContent || '').trim() : ''
+            });
+          });
+          return pres;
+        })(),
+        vinculos: (function() {
+          var vins = [];
+          obra.querySelectorAll('vinculos vinculo').forEach(function(v) {
+            vins.push({ url: v.getAttribute('url') || '', titulo: v.getAttribute('titulo') || '', texto: v.getAttribute('texto') || '' });
+          });
+          return vins;
+        })(),
+        linksExt: (function() {
+          var links = [];
+          obra.querySelectorAll('textos texto').forEach(function(t) {
+            var url = t.getAttribute('url') || '';
+            var urlImagen = t.getAttribute('urlImagen') || '';
+            links.push({
+              url: url ? ruta_textos + url : '',
+              urlImagen: urlImagen ? ruta_textos + urlImagen : '',
+              titulo: t.getAttribute('titulo') || ''
+            });
+          });
+          return links;
+        })()
+      });
+    });
+    return list;
+  }
+
+  function extractWorksFromRaw(text) {
+    var works = [];
+    var blocks = text.split(/<obra>/).slice(1);
+    for (var b = 0; b < blocks.length; b++) {
+      var end = blocks[b].indexOf('</obra>');
+      var content = end > -1 ? blocks[b].substring(0, end) : blocks[b];
+      var titulo = extractTag(content, 'titulo');
+      if (!titulo) continue;
+      var anioRaw = extractTag(content, 'anio') || '';
+      var images = [];
+      var fotoRe = /<foto\s+url=['"]([^'"]+)['"]/g;
+      var fm;
+      while ((fm = fotoRe.exec(content)) !== null) images.push(ruta_imagenes + fm[1]);
+      var repImage = images.length > 0 ? images[Math.floor(Math.random() * images.length)] : '';
+      var videos = [];
+      var vidRe = /<video\s+url=['"]([^'"]+)['"]/g;
+      var vm;
+      while ((vm = vidRe.exec(content)) !== null) videos.push(vm[1]);
+      works.push({
+        titulo: titulo, year: parseYear(anioRaw), anioRaw: anioRaw,
+        genero: extractTag(content, 'genero') || '', breve: extractTag(content, 'breve') || '',
+        descripcion: extractTag(content, 'descripcion') || '', autores: extractTag(content, 'autores') || '',
+        images: images, repImage: repImage, videos: videos,
+        presentaciones: [], vinculos: [], linksExt: []
+      });
+    }
+    return works;
+  }
+
+  function extractTag(content, tag) {
+    var open = '<' + tag + '>';
+    var close = '</' + tag + '>';
+    var s = content.indexOf(open);
+    if (s === -1) return '';
+    var e = content.indexOf(close, s);
+    if (e === -1) return '';
+    return content.substring(s + open.length, e).trim();
+  }
+
+  async function loadData() {
+    try {
+      var resp = await fetch('bitacora_biopus.xml');
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      var text = await resp.text();
+      artworks = parseXML(text);
+      artworks.sort(function(a, b) { return a.year - b.year; });
+      buildTimeline();
+      loading.classList.add('hidden');
+    } catch (err) {
+      console.error('Failed to load XML:', err);
+      loading.innerHTML = '<div class="loading-text" style="opacity:0.5">Failed to load signals</div><div style="font-family:var(--font-mono);font-size:0.5rem;margin-top:0.75rem;opacity:0.15">Run: python3 -m http.server 3000</div>';
+    }
+  }
+
+  function buildTimeline() {
+    if (artworks.length === 0) return;
+
+    // 1. Group artworks by year (preserves chronological order)
+    var groups = [];
+    var currentYear = null;
+    var currentGroup = null;
+    for (var gi = 0; gi < artworks.length; gi++) {
+      var art = artworks[gi];
+      if (art.year !== currentYear) {
+        currentGroup = { year: art.year, arts: [] };
+        groups.push(currentGroup);
+        currentYear = art.year;
+      }
+      currentGroup.arts.push(art);
+    }
+
+    // 2. Find the year with the most artworks (determines interval width)
+    var maxCount = 0;
+    for (var g = 0; g < groups.length; g++) {
+      if (groups[g].arts.length > maxCount) maxCount = groups[g].arts.length;
+    }
+
+    // 3. Since cards alternate above/below, two cards share each column
+    //    ceil(N/2) columns needed for the densest year
+    const INTERVAL_PAD = 14;
+    var maxCols = Math.ceil(maxCount / 2);
+    var intervalWidth = maxCols * CARD_WIDTH + (maxCols - 1) * CARD_GAP + INTERVAL_PAD * 2;
+    var buffer = Math.ceil(container.clientWidth / 2);
+    var globalIdx = 0;
+
+    // 4. Render each year's interval
+    groups.forEach(function(group, idx) {
+      var markerX = idx * intervalWidth;
+      var count = group.arts.length;
+      var cols = Math.ceil(count / 2);
+      var clusterWidth = cols * CARD_WIDTH + (cols - 1) * CARD_GAP;
+      // Center the cluster within its interval, with padding from the marker
+      var clusterStart = markerX + INTERVAL_PAD + (intervalWidth - INTERVAL_PAD * 2 - clusterWidth) / 2;
+
+      // Year marker at the beginning of this year's interval
+      var marker = document.createElement('div');
+      marker.className = 'year-marker' + (group.year % 5 === 0 ? ' year-marker--major' : '');
+      marker.textContent = group.year;
+      marker.style.left = markerX + 'px';
+      track.appendChild(marker);
+
+      // Store first/last marker x for scroll clamping
+      if (idx === 0) firstMarkerX = markerX;
+      lastMarkerX = markerX;
+
+      // Position each artwork card in column pairs (above + below share a column)
+      group.arts.forEach(function(art, j) {
+        var col = Math.floor(j / 2);
+        var x = clusterStart + col * (CARD_WIDTH + CARD_GAP);
+        var isAbove = globalIdx % 2 === 0;
+
+        // Signal node on the axis at each card's x position
+        var node = document.createElement('div');
+        node.className = 'signal-node';
+        node.style.left = x + 'px';
+        track.appendChild(node);
+
+        // Connector
+        var conn = document.createElement('div');
+        conn.className = 'signal-connector' + (isAbove ? '' : ' signal-connector--below');
+        conn.style.left = x + 'px';
+        if (isAbove) { conn.style.bottom = '50%'; conn.style.height = CONNECTOR_GAP + 'px'; conn.style.top = 'auto'; }
+        else { conn.style.top = '50%'; conn.style.height = CONNECTOR_GAP + 'px'; conn.style.bottom = 'auto'; }
+        track.appendChild(conn);
+
+        // Card
+        var card = document.createElement('div');
+        card.className = 'timeline-card' + (isAbove ? ' timeline-card--above' : ' timeline-card--below');
+        card.style.left = x + 'px';
+        card.style.width = CARD_WIDTH + 'px';
+        if (isAbove) { card.style.bottom = 'calc(50% + ' + (CONNECTOR_GAP + 12) + 'px)'; }
+        else { card.style.top = 'calc(50% + ' + (CONNECTOR_GAP + 12) + 'px)'; }
+
+        if (art.repImage) {
+          var img = document.createElement('img');
+          img.className = 'timeline-card-image';
+          img.src = art.repImage;
+          img.alt = art.titulo;
+          img.loading = 'lazy';
+          card.appendChild(img);
+        }
+
+        var body = document.createElement('div');
+        body.className = 'timeline-card-body';
+
+        var title = document.createElement('div');
+        title.className = 'timeline-card-title';
+        title.textContent = art.titulo;
+        body.appendChild(title);
+
+        var yearEl = document.createElement('div');
+        yearEl.className = 'timeline-card-year';
+        yearEl.textContent = art.anioRaw || String(art.year);
+        body.appendChild(yearEl);
+
+        if (art.breve) {
+          var brief = document.createElement('div');
+          brief.className = 'timeline-card-brief';
+          brief.textContent = art.breve;
+          body.appendChild(brief);
+        }
+        card.appendChild(body);
+
+        card.addEventListener('click', (function(a) {
+          return function(e) { e.stopPropagation(); openDetail(a); };
+        })(art));
+        card.addEventListener('mouseenter', (function(c) {
+          return function() { c.style.opacity = '0.5'; };
+        })(conn));
+        card.addEventListener('mouseleave', (function(c) {
+          return function() { c.style.opacity = ''; };
+        })(conn));
+
+        track.appendChild(card);
+        globalIdx++;
+      });
+    });
+
+    timelineContentWidth = groups.length * intervalWidth;
+    track.style.width = (timelineContentWidth + buffer * 2) + 'px';
+
+    // 5. Initial scroll — center the first year marker
+    if (groups.length > 0) {
+      scrollX = container.clientWidth / 2 - firstMarkerX;
+      clampScroll();
+      applyScroll();
+    }
+  }
+
+  function initDrag() {
+    container.addEventListener('mousedown', function(e) {
+      if (e.target.closest('.timeline-card') || e.target.closest('.detail-overlay')) return;
+      isDragging = true;
+      dragStartX = e.clientX;
+      dragStartScroll = scrollX;
+      container.style.cursor = 'grabbing';
+    });
+    window.addEventListener('mousemove', function(e) {
+      if (!isDragging) return;
+      scrollX = dragStartScroll - (e.clientX - dragStartX);
+      clampScroll();
+      applyScroll();
+    });
+    window.addEventListener('mouseup', function() {
+      isDragging = false;
+      container.style.cursor = 'grab';
+    });
+
+    var touchStartX = 0, touchStartScroll = 0;
+    container.addEventListener('touchstart', function(e) { touchStartX = e.touches[0].clientX; touchStartScroll = scrollX; }, { passive: true });
+    container.addEventListener('touchmove', function(e) {
+      scrollX = touchStartScroll - (e.touches[0].clientX - touchStartX);
+      clampScroll();
+      applyScroll();
+    }, { passive: true });
+
+    container.addEventListener('wheel', function(e) {
+      scrollX -= (Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY * 1.5);
+      clampScroll();
+      applyScroll();
+      e.preventDefault();
+    }, { passive: false });
+
+    document.addEventListener('keydown', function(e) {
+      if (e.target.closest('.detail-overlay')) return;
+      if (e.key === 'ArrowRight') { scrollX -= 200; clampScroll(); applyScroll(); e.preventDefault(); }
+      if (e.key === 'ArrowLeft')  { scrollX += 200; clampScroll(); applyScroll(); e.preventDefault(); }
+    });
+  }
+
+  function clampScroll() {
+    var padding = container.clientWidth / 2;
+    var totalWidth = timelineContentWidth + padding * 2;
+    var maxScroll = padding - firstMarkerX;
+    var minScroll = padding - lastMarkerX;
+    if (totalWidth < container.clientWidth) {
+      scrollX = (container.clientWidth - totalWidth) / 2;
+    } else {
+      scrollX = Math.max(minScroll, Math.min(maxScroll, scrollX));
+    }
+  }
+
+  function applyScroll() {
+    track.style.transform = 'translateX(' + scrollX + 'px) translateY(' + scrollY.toFixed(1) + 'px)';
+  }
+
+  // ─── Vertical Parallax ───
+  function initParallax() {
+    container.addEventListener('mousemove', function(e) {
+      if (isDragging) return;
+      var rect = container.getBoundingClientRect();
+      var relY = (e.clientY - rect.top) / Math.max(rect.height, 1);
+      targetScrollY = (0.5 - relY) * 216;
+      if (!parallaxRaf) {
+        parallaxRaf = requestAnimationFrame(tickParallax);
+      }
+    });
+    container.addEventListener('mouseleave', function() {
+      targetScrollY = 0;
+      if (!parallaxRaf) {
+        parallaxRaf = requestAnimationFrame(tickParallax);
+      }
+    });
+  }
+
+  function tickParallax() {
+    var diff = targetScrollY - scrollY;
+    if (Math.abs(diff) > 0.05) {
+      scrollY += diff * 0.08;
+      applyScroll();
+      parallaxRaf = requestAnimationFrame(tickParallax);
+    } else {
+      scrollY = targetScrollY;
+      applyScroll();
+      parallaxRaf = null;
+    }
+  }
+
+  function openDetail(art) {
+    if (!art) return;
+    var h = '';
+    if (art.repImage) h += '<img class="detail-hero" src="' + esc(art.repImage) + '" alt="' + esc(art.titulo) + '" loading="lazy">';
+    h += '<div class="detail-header">';
+    h += '  <div class="detail-title">' + esc(art.titulo) + '</div>';
+    h += '  <div class="detail-year">' + esc(art.anioRaw || String(art.year)) + '</div>';
+    if (art.genero) h += '  <div class="detail-genre">' + esc(art.genero) + '</div>';
+    h += '</div>';
+    if (art.descripcion) {
+      h += '<div class="detail-section"><div class="detail-section-label">Descripción</div><div class="detail-description">' + esc(art.descripcion) + '</div></div>';
+    }
+    if (art.autores) {
+      h += '<div class="detail-section"><div class="detail-section-label">Autores / Créditos</div><div class="detail-authors">' + esc(art.autores) + '</div></div>';
+    }
+    if (art.images && art.images.length > 0) {
+      h += '<div class="detail-section"><div class="detail-section-label">Archivo de imágenes (' + art.images.length + ')</div><div class="detail-gallery">';
+      art.images.forEach(function(img, idx) { h += '<img src="' + esc(img) + '" alt="Gallery image" data-full="' + esc(img) + '" loading="lazy">'; });
+      h += '</div></div>';
+    }
+    if (art.videos && art.videos.length > 0) {
+      h += '<div class="detail-section"><div class="detail-section-label">Registros audiovisuales</div>';
+      art.videos.forEach(function(v) {
+        if (v.indexOf('youtube') > -1 || v.indexOf('youtu.be') > -1 || v.indexOf('vimeo') > -1 || v.indexOf('player.') > -1) {
+          h += '<div class="detail-video"><iframe src="' + esc(v) + '" allowfullscreen loading="lazy"></iframe></div>';
+        }
+      });
+      h += '</div>';
+    }
+    if (art.presentaciones && art.presentaciones.length > 0) {
+      h += '<div class="detail-section"><div class="detail-section-label">Historial de exhibiciones</div><div class="detail-presentations">';
+      art.presentaciones.forEach(function(p) {
+        h += '<div class="presentation-item">';
+        if (p.fecha) h += '<div class="presentation-date">' + esc(p.fecha) + '</div>';
+        if (p.lugar) h += '<div>' + esc(p.lugar) + '</div>';
+        if (p.evento) h += '<div style="opacity:0.5;font-size:0.6rem;font-family:var(--font-mono);letter-spacing:0.03em">' + esc(p.evento) + '</div>';
+        h += '</div>';
+      });
+      h += '</div></div>';
+    }
+
+    if (art.vinculos && art.vinculos.length > 0) {
+      h += '<div class="detail-section"><div class="detail-section-label">Enlaces externos</div><div class="detail-links">';
+      art.vinculos.forEach(function(v) {
+        if (v.url) h += '<a class="detail-link" href="' + esc(v.url) + '" target="_blank" rel="noopener">' + esc(v.titulo || v.url) + ' →</a>';
+      });
+      h += '</div></div>';
+    }
+    if (art.linksExt && art.linksExt.length > 0) {
+      h += '<div class="detail-section"><div class="detail-section-label">Publicaciones</div><div class="detail-links">';
+      art.linksExt.forEach(function(l) {
+        if (l.url) {
+          h += '<div class="publication-item">';
+          if (l.urlImagen) h += '<img class="publication-thumb" src="' + esc(l.urlImagen) + '" alt="" loading="lazy">';
+          h += '<a class="detail-link" href="' + esc(l.url) + '" target="_blank" rel="noopener">' + esc(l.titulo || l.url) + ' →</a>';
+          h += '</div>';
+        }
+      });
+      h += '</div></div>';
+    }
+
+    detailCont.innerHTML = h;
+    overlay.classList.add('active');
+    document.body.style.overflow = 'hidden';
+    document.getElementById('detailInner').scrollTop = 0;
+
+    // Attach gallery image lightbox click handlers
+    detailCont.querySelectorAll('.detail-gallery img[data-full]').forEach(function(img) {
+      img.addEventListener('click', function() {
+        openLightbox(this.getAttribute('data-full'));
+      });
+    });
+
+  }
+
+  function esc(s) {
+    if (!s) return '';
+    var d = document.createElement('div');
+    d.textContent = s;
+    return d.innerHTML;
+  }
+
+  function closeDetail() {
+    overlay.classList.remove('active');
+    document.body.style.overflow = '';
+  }
+
+  // ─── Image Lightbox ───
+  var lightbox = document.getElementById('imageLightbox');
+  var lightboxImg = document.getElementById('lightboxImg');
+  var lightboxClose = document.getElementById('lightboxClose');
+
+  function openLightbox(src) {
+    lightboxImg.src = src;
+    lightbox.classList.add('active');
+    document.body.style.overflow = 'hidden';
+  }
+
+  function closeLightbox() {
+    lightbox.classList.remove('active');
+    document.body.style.overflow = overlay.classList.contains('active') ? 'hidden' : '';
+  }
+
+  lightboxClose.addEventListener('click', closeLightbox);
+  lightbox.addEventListener('click', function(e) { if (e.target === lightbox) closeLightbox(); });
+  document.addEventListener('keydown', function(e) {
+    if (e.key === 'Escape') {
+      if (lightbox.classList.contains('active')) closeLightbox();
+      else closeDetail();
+    }
+  });
+
+  closeBtn.addEventListener('click', closeDetail);
+  overlay.addEventListener('click', function(e) { if (e.target === overlay) closeDetail(); });
+
+  function resizeCanvas() {
+    canvas.width = container.clientWidth;
+    canvas.height = container.clientHeight;
+  }
+
+  function drawDeco() {
+    if (!ctx || !isVisible) { animFrameId = requestAnimationFrame(drawDeco); return; }
+    var w = canvas.width, h = canvas.height;
+    if (w === 0 || h === 0) { animFrameId = requestAnimationFrame(drawDeco); return; }
+    ctx.clearRect(0, 0, w, h);
+    var now = Date.now();
+    ctx.fillStyle = 'rgba(56,189,248,0.08)';
+    var barCount = Math.min(Math.floor(w / 8), 150);
+    for (var i = 0; i < barCount; i++) {
+      ctx.fillRect(i * 8, h - (1 + Math.sin(i * 0.5 + now * 0.0005) * 2 + 2), 2, 1 + Math.sin(i * 0.5 + now * 0.0005) * 2 + 2);
+    }
+    ctx.strokeStyle = 'rgba(56,189,248,0.03)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (var x = 0; x < w; x += 3) {
+      var y = h / 2 + Math.sin(x * 0.02 + now * 0.0003) * 12 + Math.sin(x * 0.05 + now * 0.0007) * 6;
+      ctx[x === 0 ? 'moveTo' : 'lineTo'](x, y);
+    }
+    ctx.stroke();
+    animFrameId = requestAnimationFrame(drawDeco);
+  }
+
+  document.addEventListener('visibilitychange', function() {
+    isVisible = !document.hidden;
+    if (isVisible && !animFrameId) animFrameId = requestAnimationFrame(drawDeco);
+  });
+
+  function init() {
+    resizeCanvas();
+    animFrameId = requestAnimationFrame(drawDeco);
+    initDrag();
+    initParallax();
+    loadData();
+    window.addEventListener('resize', function() { resizeCanvas(); clampScroll(); applyScroll(); });
+    if (window.ResizeObserver) { var ro = new ResizeObserver(function() { clampScroll(); applyScroll(); }); ro.observe(container); }
+  }
+
+  // ─── Procedural Backdrop ───
+  // Compact 2D simplex noise
+  var SimplexNoise = (function() {
+    var F2 = 0.5 * (Math.sqrt(3) - 1);
+    var G2 = (3 - Math.sqrt(3)) / 6;
+    var grad3 = [[1,1,0],[-1,1,0],[1,-1,0],[-1,-1,0],
+                 [1,0,1],[-1,0,1],[1,0,-1],[-1,0,-1],
+                 [0,1,1],[0,-1,1],[0,1,-1],[0,-1,-1]];
+    var p = [151,160,137,91,90,15,131,13,201,95,96,53,194,233,7,225,140,36,103,30,
+             69,142,8,99,37,240,21,10,23,190,6,148,247,120,234,75,0,26,197,62,
+             94,252,219,203,117,35,11,32,57,177,33,88,237,149,56,87,174,20,125,
+             136,171,168,68,175,74,165,71,134,139,48,27,166,77,146,158,231,83,
+             111,229,122,60,211,133,230,220,105,92,41,55,46,245,40,244,102,143,
+             54,65,25,63,161,1,216,80,73,209,76,132,187,208,89,18,169,200,196,
+             135,130,116,188,159,86,164,100,109,198,173,186,3,64,52,217,226,250,
+             124,123,5,202,38,147,118,126,255,82,85,212,207,206,59,227,47,16,58,
+             17,182,189,28,42,223,183,170,213,119,248,152,2,44,154,163,70,221,
+             153,101,155,167,43,172,9,129,22,39,253,19,98,108,110,79,113,224,232,
+             178,185,112,104,218,246,97,228,251,34,242,193,238,210,144,12,191,
+             179,162,241,81,51,145,235,249,14,239,107,49,192,214,31,181,199,106,
+             157,184,84,204,176,115,121,50,45,127,4,150,254,138,236,205,93,222,
+             114,67,29,24,72,243,141,128,195,78,66,215,61,156,180];
+    var perm = new Array(512);
+    for (var i = 0; i < 512; i++) perm[i] = p[i & 255];
+    function dot(g, x, y) { return g[0] * x + g[1] * y; }
+    function noise(xin, yin) {
+      var s = (xin + yin) * F2;
+      var i = Math.floor(xin + s);
+      var j = Math.floor(yin + s);
+      var t = (i + j) * G2;
+      var X0 = i - t;
+      var Y0 = j - t;
+      var x0 = xin - X0;
+      var y0 = yin - Y0;
+      var i1, j1;
+      if (x0 > y0) { i1 = 1; j1 = 0; } else { i1 = 0; j1 = 1; }
+      var x1 = x0 - i1 + G2;
+      var y1 = y0 - j1 + G2;
+      var x2 = x0 - 1 + 2 * G2;
+      var y2 = y0 - 1 + 2 * G2;
+      var ii = i & 255;
+      var jj = j & 255;
+      var gi0 = perm[ii + perm[jj]] % 12;
+      var gi1 = perm[ii + i1 + perm[jj + j1]] % 12;
+      var gi2 = perm[ii + 1 + perm[jj + 1]] % 12;
+      var n0 = 0, n1 = 0, n2 = 0;
+      var t0 = 0.5 - x0 * x0 - y0 * y0;
+      if (t0 > 0) { t0 *= t0; n0 = t0 * t0 * dot(grad3[gi0], x0, y0); }
+      var t1 = 0.5 - x1 * x1 - y1 * y1;
+      if (t1 > 0) { t1 *= t1; n1 = t1 * t1 * dot(grad3[gi1], x1, y1); }
+      var t2 = 0.5 - x2 * x2 - y2 * y2;
+      if (t2 > 0) { t2 *= t2; n2 = t2 * t2 * dot(grad3[gi2], x2, y2); }
+      return 70 * (n0 + n1 + n2);
+    }
+    return { noise: noise };
+  })();
+
+  // Backdrop canvas setup
+  var backdropEl = document.getElementById('backdrop');
+  var bCanvas = document.getElementById('backdropCanvas');
+  var bCtx = bCanvas.getContext('2d');
+  var bW = 0, bH = 0;
+
+  // Contour flow-field trails — long sweeping paths for landscape feel
+  // Screen-space coordinate system ensures trails always cover the viewport
+  // regardless of scroll position: world_x = screen_x - scroll_parallax_offset
+  var TRAIL_COUNT = 96;
+  var TRAIL_LENGTH = 700;
+  var trails = [];
+
+  function initTrails() {
+    trails = [];
+    // Initialize in screen-space, then convert to world-space using current scroll
+    var initPx = scrollX || 0;
+    var initOffset = initPx * 0.2;
+    for (var i = 0; i < TRAIL_COUNT; i++) {
+      var sx = Math.random() * bW;
+      var sy = Math.random() * bH;
+      trails.push({
+        x: sx - initOffset, // world-space = screen-space - parallax offset
+        y: sy,
+        points: [],
+        age: Math.random() * 200,
+        maxAge: 2000 + Math.random() * 2000,
+        speed: 0.4 + Math.random() * 0.8,
+        width: 0.8 + Math.random() * 2.0,
+        hueShift: Math.random() * 0.5
+      });
+    }
+  }
+
+  function updateTrail(t, time, px) {
+    // Low-frequency noise creates large-scale sweeping flow structures
+    // px contribution shifts the noise field with scroll for terrain reveal
+    var nx = (t.x + px * 0.5) * 0.0012;
+    var ny = t.y * 0.0012;
+    var n1 = SimplexNoise.noise(nx + time * 0.00004, ny + time * 0.00003);
+    var n2 = SimplexNoise.noise(nx * 1.8 + time * 0.00006 + 100, ny * 1.6 + time * 0.00005 + 100);
+    var angle = n1 * 3.5 + n2 * 1.5;
+    t.x += Math.cos(angle) * t.speed;
+    t.y += Math.sin(angle) * t.speed;
+    t.points.push({ x: t.x, y: t.y });
+    if (t.points.length > TRAIL_LENGTH) t.points.shift();
+    t.age++;
+    // Screen-space respawn check: convert world-x to screen-x using parallax offset
+    // This is the critical fix — trails are rendered at screen_x = t.x + px*0.2,
+    // so respawn decisions must use screen-space bounds, not world-space bounds.
+    var sx = t.x + px * 0.2;
+    if (t.age > t.maxAge || sx < -bW * 0.5 || sx > bW * 1.5 || t.y < -bH * 0.5 || t.y > bH * 1.5) {
+      // Generate new screen-space position, then convert to world-space
+      var offX = px * 0.2;
+      var edge = Math.floor(Math.random() * 4);
+      var sx_new, sy_new;
+      if (edge === 0) { sx_new = -bW * 0.15; sy_new = Math.random() * bH; }
+      else if (edge === 1) { sx_new = bW * 1.15; sy_new = Math.random() * bH; }
+      else if (edge === 2) { sx_new = Math.random() * bW; sy_new = -bH * 0.15; }
+      else { sx_new = Math.random() * bW; sy_new = bH * 1.15; }
+      t.x = sx_new - offX; // convert screen-space to world-space
+      t.y = sy_new;
+      t.points = [];
+      t.points.push({ x: t.x, y: t.y });
+      t.age = 0;
+      t.maxAge = 2000 + Math.random() * 2000;
+      t.speed = 0.4 + Math.random() * 0.8;
+      t.width = 0.8 + Math.random() * 2.0;
+    }
+  }
+
+  function drawContour(cx, time, px) {
+    // Parallax: contour-field layer moves at ~20% of foreground scroll
+    var offsetX = px * 0.2;
+    for (var i = 0; i < trails.length; i++) {
+      var t = trails[i];
+      updateTrail(t, time, px);
+      if (t.points.length < 3) continue;
+      var alpha = 0.35;
+      var fadeIn = Math.min(t.age / 40, 1);
+      var fadeOut = Math.min((t.maxAge - t.age) / 180, 1);
+      alpha *= fadeIn * fadeOut;
+      alpha += 0.05 * (1 - t.hueShift);
+      cx.beginPath();
+      // Apply scroll offset so the whole contour field translates with scroll
+      cx.moveTo(t.points[0].x + offsetX, t.points[0].y);
+      for (var j = 1; j < t.points.length; j++) {
+        cx.lineTo(t.points[j].x + offsetX, t.points[j].y);
+      }
+      cx.strokeStyle = 'rgba(60, 148, 212, ' + alpha.toFixed(4) + ')';
+      cx.lineWidth = t.width;
+      cx.stroke();
+    }
+  }
+
+  // Atmospheric color blobs
+  var BLOB_COUNT = 28;
+  var DEEP_BLOB_COUNT = 10;
+  var blobColors = [
+    { r: 50, g: 80, b: 160 },
+    { r: 30, g: 100, b: 140 },
+    { r: 60, g: 90, b: 150 },
+    { r: 80, g: 55, b: 120 },
+    { r: 90, g: 40, b: 75 },
+    { r: 40, g: 70, b: 110 },
+    { r: 25, g: 90, b: 130 },
+    { r: 70, g: 50, b: 100 }
+  ];
+  var deepBlobColors = [
+    { r: 20, g: 40, b: 80 },
+    { r: 15, g: 50, b: 70 },
+    { r: 30, g: 35, b: 60 },
+    { r: 40, g: 25, b: 50 }
+  ];
+  var blobs = [];
+  var deepBlobs = [];
+
+  function initBlobs() {
+    blobs = [];
+    for (var i = 0; i < BLOB_COUNT; i++) {
+      var c = blobColors[i % blobColors.length];
+      blobs.push({
+        x: Math.random() * bW,
+        y: Math.random() * bH,
+        radius: 150 + Math.random() * 400,
+        r: c.r, g: c.g, b: c.b,
+        dx: (Math.random() - 0.5) * 0.08,
+        dy: (Math.random() - 0.5) * 0.06,
+        opacity: 0.10 + Math.random() * 0.14,
+        phase: Math.random() * 6.28
+      });
+    }
+    // Deep layer — very large, faint blobs that move more slowly
+    deepBlobs = [];
+    for (var j = 0; j < DEEP_BLOB_COUNT; j++) {
+      var dc = deepBlobColors[j % deepBlobColors.length];
+      deepBlobs.push({
+        x: Math.random() * bW,
+        y: Math.random() * bH,
+        radius: 400 + Math.random() * 600,
+        r: dc.r, g: dc.g, b: dc.b,
+        dx: (Math.random() - 0.5) * 0.03,
+        dy: (Math.random() - 0.5) * 0.02,
+        opacity: 0.04 + Math.random() * 0.06,
+        phase: Math.random() * 6.28
+      });
+    }
+  }
+
+  function drawAtmosphere(cx, time, px) {
+    // Midground: parallax at ~10% for perceptible but slow drift
+    var atmosOffsetX = px * 0.1;
+    for (var i = 0; i < blobs.length; i++) {
+      var b = blobs[i];
+      // Gentle drift with oscillation
+      b.x += b.dx + Math.sin(time * 0.00003 + b.phase) * 0.015;
+      b.y += b.dy + Math.cos(time * 0.000025 + b.phase * 0.7) * 0.015;
+      b.radius += Math.sin(time * 0.00002 + b.phase * 1.3) * 0.08;
+      b.radius = Math.max(80, Math.min(400, b.radius));
+      // Soft wrap around
+      if (b.x < -b.radius * 2) b.x = bW + b.radius;
+      if (b.x > bW + b.radius * 2) b.x = -b.radius;
+      if (b.y < -b.radius * 2) b.y = bH + b.radius;
+      if (b.y > bH + b.radius * 2) b.y = -b.radius;
+      var bx = b.x + atmosOffsetX;
+      var by = b.y;
+      var grad = cx.createRadialGradient(bx, by, 0, bx, by, b.radius);
+      var op = b.opacity * (0.7 + 0.3 * Math.sin(time * 0.000015 + b.phase));
+      op = Math.max(0.002, Math.min(0.35, op));
+      grad.addColorStop(0, 'rgba(' + b.r + ',' + b.g + ',' + b.b + ',' + op.toFixed(4) + ')');
+      grad.addColorStop(0.4, 'rgba(' + b.r + ',' + b.g + ',' + b.b + ',' + (op * 0.4).toFixed(4) + ')');
+      grad.addColorStop(1, 'rgba(' + b.r + ',' + b.g + ',' + b.b + ',0)');
+      cx.fillStyle = grad;
+      cx.fillRect(bx - b.radius, by - b.radius, b.radius * 2, b.radius * 2);
+    }
+  }
+
+  // Deep terrain field — large-scale faint structures at very slow parallax
+  function drawDeepField(cx, time, px) {
+    var deepOffsetX = px * 0.05;
+    // Deep layer blobs — very large, faint color fields
+    for (var k = 0; k < deepBlobs.length; k++) {
+      var db = deepBlobs[k];
+      db.x += db.dx + Math.sin(time * 0.00002 + db.phase) * 0.01;
+      db.y += db.dy + Math.cos(time * 0.000015 + db.phase * 0.7) * 0.008;
+      if (db.x < -db.radius) db.x = bW + db.radius;
+      if (db.x > bW + db.radius) db.x = -db.radius;
+      if (db.y < -db.radius) db.y = bH + db.radius;
+      if (db.y > bH + db.radius) db.y = -db.radius;
+      var dbx = db.x + deepOffsetX;
+      var dby = db.y;
+      var dgrad = cx.createRadialGradient(dbx, dby, 0, dbx, dby, db.radius);
+      var dop = db.opacity * (0.7 + 0.3 * Math.sin(time * 0.00001 + db.phase));
+      dop = Math.max(0.002, Math.min(0.12, dop));
+      dgrad.addColorStop(0, 'rgba(' + db.r + ',' + db.g + ',' + db.b + ',' + dop.toFixed(4) + ')');
+      dgrad.addColorStop(0.5, 'rgba(' + db.r + ',' + db.g + ',' + db.b + ',' + (dop * 0.3).toFixed(4) + ')');
+      dgrad.addColorStop(1, 'rgba(' + db.r + ',' + db.g + ',' + db.b + ',0)');
+      cx.fillStyle = dgrad;
+      cx.fillRect(dbx - db.radius, dby - db.radius, db.radius * 2, db.radius * 2);
+    }
+    // Noise-derived banding for bedrock / terrain feel
+    cx.lineWidth = 6;
+    var bandCount = 6;
+    for (var band = 0; band < bandCount; band++) {
+      var baseY = (band + 0.5) * bH / bandCount;
+      cx.beginPath();
+      for (var x = 0; x <= bW; x += 12) {
+        var n = SimplexNoise.noise(
+          (x + deepOffsetX) * 0.0012 + band * 0.7 + time * 0.00002,
+          baseY * 0.002 + time * 0.000015
+        );
+        cx.lineTo(x, baseY + n * 50);
+      }
+      cx.strokeStyle = 'rgba(30, 75, 140, 0.02)';
+      cx.stroke();
+    }
+    // Large-scale faint vertical bands for depth
+    cx.lineWidth = 8;
+    for (var v = 0; v < 4; v++) {
+      cx.beginPath();
+      for (var y = 0; y <= bH; y += 12) {
+        var n2 = SimplexNoise.noise(
+          deepOffsetX * 0.002 + v * 1.2 + time * 0.00001,
+          y * 0.0015 + time * 0.00001
+        );
+        cx.lineTo((v + 0.5) * bW / 4 + deepOffsetX + n2 * 80, y);
+      }
+      cx.strokeStyle = 'rgba(20, 60, 120, 0.015)';
+      cx.stroke();
+    }
+  }
+
+  function resizeBackdrop() {
+    bW = container.clientWidth;
+    bH = container.clientHeight;
+    bCanvas.width = bW;
+    bCanvas.height = bH;
+  }
+
+  var backdropAnimId = null;
+  var backdropStartTime = Date.now();
+
+  function tickBackdrop() {
+    if (!backdropEl || !backdropEl.parentNode) { backdropAnimId = null; return; }
+    var elapsed = Date.now() - backdropStartTime;
+    var px = scrollX || 0;
+    bCtx.clearRect(0, 0, bW, bH);
+    // Draw from back to front: deep field → atmosphere → contour
+    drawDeepField(bCtx, elapsed, px);
+    drawAtmosphere(bCtx, elapsed, px);
+    drawContour(bCtx, elapsed, px);
+    backdropAnimId = requestAnimationFrame(tickBackdrop);
+  }
+
+  function initBackdrop() {
+    resizeBackdrop();
+    initTrails();
+    initBlobs();
+    if (backdropAnimId) cancelAnimationFrame(backdropAnimId);
+    backdropAnimId = requestAnimationFrame(tickBackdrop);
+  }
+
+  // Extend the existing init function
+  var origInit = init;
+  init = function() {
+    origInit();
+    initBackdrop();
+  };
+
+  // Resize backdrop on window resize
+  window.addEventListener('resize', function() {
+    resizeBackdrop();
+  });
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+})();
+</script>
+</body>
+</html>
